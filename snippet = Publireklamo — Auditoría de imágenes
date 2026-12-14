@@ -1,0 +1,1130 @@
+/**
+ * PUBLIREKLAMO — Editor de imágenes de producto v1.0
+ * Normaliza la IMAGEN PRINCIPAL de los productos WooCommerce a un lienzo blanco
+ * de 1080 × 1080 px con margen interior (dentro del propio archivo, no CSS).
+ *
+ * Code Snippets: pegar SIN <?php, tipo PHP, «Ejecutar en todas partes»
+ * (necesario para que la protección frente a importadores funcione también en cron).
+ *
+ * Menú: Proveedores → Generales → Editor de imágenes (respaldo: Herramientas → Editor de imágenes).
+ *
+ * Qué hace:
+ *  1. Detectar: analiza por lotes las imágenes principales (simples y padres variables,
+ *     importados o manuales) y guarda un diagnóstico por producto.
+ *  2. Corregir: recorta el fondo blanco sobrante, reescala el objeto sin deformarlo y lo
+ *     centra en un lienzo blanco 1080 × 1080 con ≥ 20 px de margen. Crea un NUEVO adjunto
+ *     (AVIF por defecto, GD directo como los importadores) y conserva el original para restaurar.
+ *
+ * Qué NO hace: no toca precios, stock, SKU, categorías, variaciones, galerías ni otros snippets.
+ * Nunca sobrescribe ni borra adjuntos originales. No procesa variaciones ni galería (v1).
+ */
+if ( ! defined( 'ABSPATH' ) ) { exit; }
+
+if ( ! class_exists( 'PR_Editor_Imagenes_Producto' ) ) {
+final class PR_Editor_Imagenes_Producto {
+
+	const SLUG      = 'pr-general-editor-imagenes'; // «pr-general» => Proveedores lo clasifica en Generales.
+	const NONCE     = 'pr_imged_v1';
+	const OPT_SET   = 'pr_imged_settings_v1';
+	const OPT_SCAN  = 'pr_imged_scan_v1';
+	const OPT_JOB   = 'pr_imged_fix_job_v1';
+	const OPT_LOG   = 'pr_imged_log_v1';
+	const OPT_TEST  = 'pr_imged_tested_v1';
+	const M_DIAG    = '_pr_imged_diag';
+	const M_STATUS  = '_pr_imged_status';
+	const M_ORIG    = '_pr_imged_original_id';
+	const M_CORR    = '_pr_imged_corrected_id';
+	const M_GEN     = '_pr_imged_generated';
+	const M_VERS    = '_pr_imged_versions';
+	const PER_PAGE  = 30;
+	const MAX_PIXELS = 25000000;
+
+	/** true mientras ESTE snippet cambia una imagen principal (la protección lo deja pasar). */
+	private static $writing = false;
+	private static $blocked_logged = array();
+
+	/* =========================================================
+	 * 0. ARRANQUE
+	 * ========================================================= */
+	public static function boot() {
+		// Antes que el organizador (999) y que Proveedores (9999), para que nos encuentren.
+		add_action( 'admin_menu', array( __CLASS__, 'menu' ), 30 );
+		foreach ( array( 'scan_start', 'scan_step', 'scan_cancel', 'test', 'fix_one', 'fix_start', 'fix_step', 'fix_cancel', 'restore', 'avif_test' ) as $a ) {
+			add_action( 'wp_ajax_pr_imged_' . $a, array( __CLASS__, 'ajax_' . $a ) );
+		}
+		// Protección de la imagen corregida frente a procesos automáticos (importadores, cron).
+		add_filter( 'update_post_metadata', array( __CLASS__, 'guard_update' ), 10, 5 );
+		add_filter( 'add_post_metadata', array( __CLASS__, 'guard_add' ), 10, 5 );
+		add_filter( 'delete_post_metadata', array( __CLASS__, 'guard_delete' ), 10, 5 );
+	}
+
+	public static function menu() {
+		add_management_page( 'Editor de imágenes — Publireklamo', 'Editor de imágenes', 'manage_woocommerce', self::SLUG, array( __CLASS__, 'page' ) );
+	}
+
+	/* =========================================================
+	 * 1. AJUSTES
+	 * ========================================================= */
+	public static function defaults() {
+		return array(
+			'canvas'      => 1080, // Lado del lienzo final (px).
+			'margin'      => 20,   // Margen blanco interior mínimo (px).
+			'min_fill'    => 85,   // % mínimo que debe ocupar el lado mayor del objeto dentro del área útil.
+			'white_tol'   => 242,  // Un píxel es «fondo» si R, G y B ≥ este valor.
+			'max_upscale' => 3.0,  // Ampliación máxima permitida antes de pedir revisión manual.
+			'format'      => 'avif',
+			'quality'     => 80,
+			'fallback'    => 'none', // Si AVIF falla: none | webp | jpeg.
+			'scan_batch'  => 10,
+			'protect'     => 1,
+		);
+	}
+	public static function settings() {
+		$s = get_option( self::OPT_SET, array() );
+		$s = wp_parse_args( is_array( $s ) ? $s : array(), self::defaults() );
+		$s['canvas']      = 1080; // Fijo en v1, según especificación.
+		$s['margin']      = max( 0, min( 300, (int) $s['margin'] ) );
+		$s['min_fill']    = max( 30, min( 100, (int) $s['min_fill'] ) );
+		$s['white_tol']   = max( 200, min( 254, (int) $s['white_tol'] ) );
+		$s['max_upscale'] = max( 1.0, min( 6.0, (float) $s['max_upscale'] ) );
+		$s['format']      = in_array( $s['format'], array( 'avif', 'webp', 'jpeg' ), true ) ? $s['format'] : 'avif';
+		$s['quality']     = max( 40, min( 95, (int) $s['quality'] ) );
+		$s['fallback']    = in_array( $s['fallback'], array( 'none', 'webp', 'jpeg' ), true ) ? $s['fallback'] : 'none';
+		$s['scan_batch']  = max( 1, min( 40, (int) $s['scan_batch'] ) );
+		$s['protect']     = empty( $s['protect'] ) ? 0 : 1;
+		return $s;
+	}
+	/** Huella de los parámetros que afectan al DIAGNÓSTICO. */
+	private static function diag_hash( $s ) {
+		return substr( md5( implode( '|', array( 'd1', $s['canvas'], $s['margin'], $s['min_fill'], $s['white_tol'], $s['max_upscale'] ) ) ), 0, 12 );
+	}
+	/** Huella de los parámetros que afectan al ARCHIVO generado. */
+	private static function build_hash( $s ) {
+		return substr( md5( implode( '|', array( 'b1', $s['canvas'], $s['margin'], $s['white_tol'], $s['format'], $s['quality'], $s['fallback'] ) ) ), 0, 12 );
+	}
+
+	/* =========================================================
+	 * 2. UTILIDADES
+	 * ========================================================= */
+	private static function can() { return current_user_can( 'manage_woocommerce' ); }
+
+	private static function check_ajax() {
+		if ( ! self::can() ) { wp_send_json_error( array( 'message' => 'Sin permisos.' ), 403 ); }
+		check_ajax_referer( self::NONCE, 'nonce' );
+		if ( ! class_exists( 'WooCommerce' ) ) { wp_send_json_error( array( 'message' => 'WooCommerce no está activo.' ), 400 ); }
+		if ( function_exists( 'wp_raise_memory_limit' ) ) { wp_raise_memory_limit( 'image' ); }
+		if ( function_exists( 'set_time_limit' ) ) { @set_time_limit( 120 ); }
+	}
+
+	public static function log( $pid, $action, $ok, $message ) {
+		$log = get_option( self::OPT_LOG, array() );
+		if ( ! is_array( $log ) ) { $log = array(); }
+		$sku = '';
+		if ( $pid && function_exists( 'wc_get_product' ) ) { $p = wc_get_product( $pid ); if ( $p ) { $sku = (string) $p->get_sku( 'edit' ); } }
+		$log[] = array( 't' => current_time( 'mysql' ), 'pid' => (int) $pid, 'sku' => $sku, 'a' => (string) $action, 'ok' => $ok ? 1 : 0, 'm' => wp_strip_all_tags( (string) $message ) );
+		update_option( self::OPT_LOG, array_slice( $log, -300 ), false );
+	}
+
+	public static function supplier( $p ) {
+		$sku = strtoupper( (string) $p->get_sku( 'edit' ) );
+		if ( $p->get_meta( '_pr_supplier', true ) === 'makito' ) { return 'Makito'; }
+		if ( strpos( (string) $p->get_meta( '_pr_cifra_origin', true ), 'cifra' ) === 0 ) { return 'Cifra'; }
+		if ( strpos( $sku, 'PK03' ) === 0 ) { return 'Stricker'; }
+		if ( strpos( $sku, 'PK02' ) === 0 ) { return 'Cifra'; }
+		if ( $p->get_meta( '_pr_pk01_csv_imported', true ) === 'yes' ) { return 'Manual (CSV PK01)'; }
+		if ( strpos( $sku, 'PK01' ) === 0 ) { return 'Makito / PK01'; }
+		return 'Manual';
+	}
+
+	private static function status_label( $st ) {
+		$l = array( 'ajuste' => 'Necesita ajuste', 'ok' => 'Correcta', 'manual' => 'Revisión manual', 'sin_imagen' => 'Sin imagen', 'error' => 'Error', 'corregida' => 'Corregida' );
+		return isset( $l[ $st ] ) ? $l[ $st ] : $st;
+	}
+	private static function status_color( $st ) {
+		$c = array( 'ajuste' => '#b26200', 'ok' => '#008a20', 'manual' => '#7a5cc4', 'sin_imagen' => '#646970', 'error' => '#d63638', 'corregida' => '#2271b1' );
+		return isset( $c[ $st ] ) ? $c[ $st ] : '#50575e';
+	}
+
+	/** Busca un producto por SKU (padre o variación), ID o nombre. Devuelve IDs de padres. */
+	private static function find_products( $q ) {
+		$q = trim( (string) $q );
+		if ( $q === '' ) { return array(); }
+		$ids = array();
+		$by_sku = (int) wc_get_product_id_by_sku( $q );
+		if ( $by_sku ) {
+			$p = wc_get_product( $by_sku );
+			if ( $p && $p->is_type( 'variation' ) ) { $by_sku = (int) $p->get_parent_id(); }
+			if ( $by_sku ) { return array( $by_sku ); }
+		}
+		if ( ctype_digit( $q ) && get_post_type( (int) $q ) === 'product' ) { return array( (int) $q ); }
+		global $wpdb;
+		$like = '%' . $wpdb->esc_like( $q ) . '%';
+		$sku_ids = $wpdb->get_col( $wpdb->prepare( "SELECT pm.post_id FROM {$wpdb->postmeta} pm JOIN {$wpdb->posts} p ON p.ID=pm.post_id WHERE pm.meta_key='_sku' AND pm.meta_value LIKE %s AND p.post_type='product' AND p.post_status NOT IN ('trash','auto-draft') LIMIT 20", $like ) );
+		$title_ids = get_posts( array( 'post_type' => 'product', 'post_status' => array( 'publish', 'draft', 'pending', 'private' ), 's' => $q, 'fields' => 'ids', 'posts_per_page' => 20, 'no_found_rows' => true ) );
+		foreach ( array_merge( (array) $sku_ids, (array) $title_ids ) as $id ) { $ids[ (int) $id ] = (int) $id; }
+		return array_values( $ids );
+	}
+
+	/* =========================================================
+	 * 3. MOTOR DE DIAGNÓSTICO (GD)
+	 * ========================================================= */
+	private static function load_gd( $path ) {
+		if ( ! function_exists( 'imagecreatetruecolor' ) ) { return new WP_Error( 'pr_imged_gd', 'El servidor no tiene la extensión GD de PHP.' ); }
+		$info = @getimagesize( $path );
+		if ( ! $info ) { return new WP_Error( 'pr_imged_read', 'El archivo no es una imagen legible.' ); }
+		if ( (float) $info[0] * (float) $info[1] > self::MAX_PIXELS ) {
+			return new WP_Error( 'pr_imged_big', 'Imagen demasiado grande para procesarla con seguridad (' . (int) $info[0] . '×' . (int) $info[1] . ').' );
+		}
+		$mime = (string) ( $info['mime'] ?? '' );
+		$fn = array( 'image/jpeg' => 'imagecreatefromjpeg', 'image/png' => 'imagecreatefrompng', 'image/webp' => 'imagecreatefromwebp', 'image/avif' => 'imagecreatefromavif', 'image/gif' => 'imagecreatefromgif' );
+		$im = false;
+		try {
+			if ( isset( $fn[ $mime ] ) && function_exists( $fn[ $mime ] ) ) { $im = @call_user_func( $fn[ $mime ], $path ); }
+			if ( ! $im ) {
+				$data = @file_get_contents( $path );
+				if ( is_string( $data ) && $data !== '' ) { $im = @imagecreatefromstring( $data ); }
+				unset( $data );
+			}
+		} catch ( Throwable $e ) { $im = false; }
+		if ( ! $im ) { return new WP_Error( 'pr_imged_decode', 'GD no puede abrir este formato (' . ( $mime ?: 'desconocido' ) . ') en el servidor.' ); }
+		if ( ! imageistruecolor( $im ) ) { imagepalettetotruecolor( $im ); }
+		return array( 'im' => $im, 'mime' => $mime, 'w' => imagesx( $im ), 'h' => imagesy( $im ) );
+	}
+
+	/** Copia aplanada sobre blanco (la transparencia pasa a ser fondo blanco). */
+	private static function flatten( $im, $w, $h, $tw = null, $th = null ) {
+		$tw = $tw ?: $w; $th = $th ?: $h;
+		$out = imagecreatetruecolor( $tw, $th );
+		imagefill( $out, 0, 0, imagecolorallocate( $out, 255, 255, 255 ) );
+		imagealphablending( $out, true );
+		if ( $tw === $w && $th === $h ) { imagecopy( $out, $im, 0, 0, 0, 0, $w, $h ); }
+		else { imagecopyresampled( $out, $im, 0, 0, 0, 0, $tw, $th, $w, $h ); }
+		return $out;
+	}
+
+	/**
+	 * Analiza una imagen GD ya cargada. Devuelve el diagnóstico con la caja del objeto
+	 * en coordenadas del original. No modifica nada.
+	 */
+	public static function analyze_gd( $im, $w, $h, $s, $allow_alpha_check = true ) {
+		$r = array( 'w' => $w, 'h' => $h, 'bbox' => null, 'margin' => null, 'fill' => null, 'scale' => null, 'reasons' => array(), 'notes' => array(), 'confident' => true, 'transparent' => false );
+		$k  = min( 1.0, 500 / max( $w, $h ) );
+		$sw = max( 1, (int) round( $w * $k ) ); $sh = max( 1, (int) round( $h * $k ) );
+		$kx = $sw / $w; $ky = $sh / $h;
+
+		// Transparencia: muestreo del canal alfa a escala reducida.
+		if ( $allow_alpha_check ) {
+			$a = imagecreatetruecolor( $sw, $sh );
+			imagealphablending( $a, false ); imagesavealpha( $a, true );
+			imagefill( $a, 0, 0, imagecolorallocatealpha( $a, 255, 255, 255, 127 ) );
+			imagecopyresampled( $a, $im, 0, 0, 0, 0, $sw, $sh, $w, $h );
+			$transp = 0; $step = max( 1, (int) floor( min( $sw, $sh ) / 120 ) ); $n = 0;
+			for ( $y = 0; $y < $sh; $y += $step ) { for ( $x = 0; $x < $sw; $x += $step ) { $n++; if ( ( ( imagecolorat( $a, $x, $y ) >> 24 ) & 127 ) > 12 ) { $transp++; } } }
+			imagedestroy( $a );
+			$r['transparent'] = $n > 0 && ( $transp / $n ) > 0.005;
+		}
+
+		$flat = self::flatten( $im, $w, $h, $sw, $sh );
+		$tol  = (int) $s['white_tol'];
+		$rows = array_fill( 0, $sh, 0 ); $cols = array_fill( 0, $sw, 0 );
+		$cs = max( 3, (int) round( 0.06 * min( $sw, $sh ) ) );
+		$corner = array( 0, 0, 0, 0 ); $corner_n = $cs * $cs;
+		for ( $y = 0; $y < $sh; $y++ ) {
+			for ( $x = 0; $x < $sw; $x++ ) {
+				$c = imagecolorat( $flat, $x, $y );
+				$R = ( $c >> 16 ) & 255; $G = ( $c >> 8 ) & 255; $B = $c & 255;
+				$mn = min( $R, $G, $B ); $mx = max( $R, $G, $B );
+				$is_content = ( $mn < $tol ) || ( $mx - $mn > 24 );
+				if ( $is_content ) { $rows[ $y ]++; $cols[ $x ]++; }
+				elseif ( $y < $cs || $y >= $sh - $cs ) {
+					if ( $x < $cs ) { $corner[ $y < $cs ? 0 : 2 ]++; }
+					elseif ( $x >= $sw - $cs ) { $corner[ $y < $cs ? 1 : 3 ]++; }
+				}
+			}
+		}
+		imagedestroy( $flat );
+
+		$white_corners = 0;
+		foreach ( $corner as $cnt ) { if ( $cnt / $corner_n >= 0.9 ) { $white_corners++; } }
+
+		$thr = ( min( $sw, $sh ) < 60 ) ? 1 : 2;
+		$y0 = $y1 = $x0 = $x1 = -1;
+		for ( $i = 0; $i < $sh; $i++ ) { if ( $rows[ $i ] >= $thr ) { if ( $y0 < 0 ) { $y0 = $i; } $y1 = $i; } }
+		for ( $i = 0; $i < $sw; $i++ ) { if ( $cols[ $i ] >= $thr ) { if ( $x0 < 0 ) { $x0 = $i; } $x1 = $i; } }
+
+		if ( $y0 < 0 || $x0 < 0 ) {
+			$r['confident'] = false;
+			$r['reasons'][] = 'No se distingue el objeto del fondo (¿producto blanco o imagen vacía?)';
+			return $r;
+		}
+		if ( $white_corners < 3 ) {
+			$r['confident'] = false;
+			$r['reasons'][] = 'El fondo no parece blanco uniforme (esquinas con color, degradado o sombra)';
+		}
+
+		// Caja en coordenadas originales, con 1 px reducido de seguridad (solo añade blanco).
+		$ox0 = max( 0, (int) floor( ( $x0 - 1 ) / $kx ) );
+		$oy0 = max( 0, (int) floor( ( $y0 - 1 ) / $ky ) );
+		$ox1 = min( $w - 1, (int) ceil( ( $x1 + 2 ) / $kx ) - 1 );
+		$oy1 = min( $h - 1, (int) ceil( ( $y1 + 2 ) / $ky ) - 1 );
+		$bw = $ox1 - $ox0 + 1; $bh = $oy1 - $oy0 + 1;
+		$r['bbox'] = array( $ox0, $oy0, $ox1, $oy1 );
+
+		if ( ( $bw * $bh ) / ( $w * $h ) < 0.01 ) {
+			$r['confident'] = false;
+			$r['reasons'][] = 'Objeto muy pequeño o detección dudosa (ocupa menos del 1 % de la foto)';
+		}
+		$touch = ( $x0 === 0 || $y0 === 0 || $x1 === $sw - 1 || $y1 === $sh - 1 );
+		if ( $touch ) { $r['notes'][] = 'El objeto llega al borde de la foto original'; }
+
+		$C = (int) $s['canvas']; $M = (int) $s['margin']; $area = max( 10, $C - 2 * $M );
+		$scale = min( $area / $bw, $area / $bh );
+		$r['scale'] = round( $scale, 3 );
+		if ( $scale > (float) $s['max_upscale'] ) {
+			$r['confident'] = false;
+			$r['reasons'][] = 'Resolución insuficiente: habría que ampliar el objeto ×' . number_format_i18n( $scale, 1 );
+		} elseif ( $scale > 1.6 ) {
+			$r['notes'][] = 'Se ampliará ×' . number_format_i18n( $scale, 1 ) . ' (puede perder nitidez)';
+		}
+
+		$tol_px = (int) ceil( 1 / min( $kx, $ky ) ) + 1; // error máximo de la medida reducida
+		$margin = min( $ox0, $oy0, $w - 1 - $ox1, $h - 1 - $oy1 );
+		$r['margin'] = $touch ? 0 : (int) $margin;
+		$r['fill']   = round( 100 * max( $bw, $bh ) / ( ( $w === $C && $h === $C ) ? $area : ( max( $w, $h ) - 2 * $M ) ), 1 );
+
+		if ( $w !== $C || $h !== $C ) {
+			$r['reasons'][] = 'Dimensiones ' . $w . '×' . $h . ' (debe ser ' . $C . '×' . $C . ')';
+		} else {
+			if ( $touch || $margin + $tol_px < $M ) {
+				$r['reasons'][] = $touch ? 'El objeto toca el borde' : 'Margen de ' . (int) $margin . ' px (mínimo ' . $M . ' px)';
+			}
+			if ( $r['fill'] < (float) $s['min_fill'] ) {
+				$r['reasons'][] = 'Objeto pequeño: ocupa el ' . number_format_i18n( $r['fill'], 0 ) . ' % del área útil (mín. ' . (int) $s['min_fill'] . ' %)';
+			}
+		}
+		if ( $r['transparent'] ) {
+			$r['confident'] = false;
+			$r['reasons'][] = 'Imagen con transparencia: se aplanará sobre blanco; revisa la vista previa';
+		}
+		return $r;
+	}
+
+	/** Diagnóstico completo de un adjunto. */
+	public static function analyze_attachment( $att_id, $s ) {
+		$path = get_attached_file( $att_id );
+		if ( ! $path || ! is_readable( $path ) ) { return array( 'status' => 'error', 'reasons' => array( 'No se encuentra el archivo de la imagen en el servidor' ) ); }
+		$g = self::load_gd( $path );
+		if ( is_wp_error( $g ) ) { return array( 'status' => 'error', 'reasons' => array( $g->get_error_message() ) ); }
+		$r = self::analyze_gd( $g['im'], $g['w'], $g['h'], $s );
+		imagedestroy( $g['im'] );
+		$r['mime'] = $g['mime'];
+		if ( ! $r['confident'] ) { $r['status'] = 'manual'; }
+		elseif ( $r['reasons'] ) { $r['status'] = 'ajuste'; }
+		else { $r['status'] = 'ok'; }
+		return $r;
+	}
+
+	/** Diagnostica un producto y guarda el resultado en sus metadatos. */
+	public static function diagnose_product( $pid, $force = false ) {
+		$p = wc_get_product( $pid );
+		if ( ! $p || $p->is_type( 'variation' ) ) { return null; }
+		$s = self::settings();
+		$img = (int) $p->get_image_id( 'edit' );
+		$prev = get_post_meta( $pid, self::M_DIAG, true );
+		$hash = self::diag_hash( $s );
+		if ( ! $force && is_array( $prev ) && (int) ( $prev['source_id'] ?? -1 ) === $img && ( $prev['hash'] ?? '' ) === $hash ) { return $prev; }
+
+		if ( ! $img ) {
+			$d = array( 'status' => 'sin_imagen', 'reasons' => array( 'El producto no tiene imagen principal' ) );
+		} elseif ( ! wp_attachment_is_image( $img ) ) {
+			$d = array( 'status' => 'sin_imagen', 'reasons' => array( 'La imagen asignada (ID ' . $img . ') no existe o no es una imagen' ) );
+		} else {
+			$d = self::analyze_attachment( $img, $s );
+		}
+		$corr = (int) get_post_meta( $pid, self::M_CORR, true );
+		if ( $corr && $img === $corr && $d['status'] === 'ok' ) { $d['status'] = 'corregida'; }
+		$d['source_id'] = $img;
+		$d['hash'] = $hash;
+		$d['time'] = time();
+		update_post_meta( $pid, self::M_DIAG, $d );
+		update_post_meta( $pid, self::M_STATUS, $d['status'] );
+		return $d;
+	}
+
+	/* =========================================================
+	 * 4. MOTOR DE NORMALIZACIÓN
+	 * ========================================================= */
+	/** Construye el lienzo normalizado (GD) a partir de un adjunto. */
+	public static function build_canvas( $att_id, $s, &$diag = null ) {
+		$path = get_attached_file( $att_id );
+		if ( ! $path || ! is_readable( $path ) ) { return new WP_Error( 'pr_imged_missing', 'No se encuentra el archivo original.' ); }
+		$g = self::load_gd( $path );
+		if ( is_wp_error( $g ) ) { return $g; }
+		$diag = self::analyze_gd( $g['im'], $g['w'], $g['h'], $s );
+		if ( empty( $diag['bbox'] ) ) { imagedestroy( $g['im'] ); return new WP_Error( 'pr_imged_nobox', 'No se pudo localizar el objeto: ' . implode( '; ', $diag['reasons'] ) ); }
+		list( $x0, $y0, $x1, $y1 ) = $diag['bbox'];
+		$bw = $x1 - $x0 + 1; $bh = $y1 - $y0 + 1;
+		$C = (int) $s['canvas']; $M = (int) $s['margin']; $area = $C - 2 * $M;
+		$scale = min( $area / $bw, $area / $bh );
+		$nw = max( 1, min( $area, (int) round( $bw * $scale ) ) );
+		$nh = max( 1, min( $area, (int) round( $bh * $scale ) ) );
+
+		$flat = self::flatten( $g['im'], $g['w'], $g['h'] );
+		imagedestroy( $g['im'] );
+		$canvas = imagecreatetruecolor( $C, $C );
+		imagefill( $canvas, 0, 0, imagecolorallocate( $canvas, 255, 255, 255 ) );
+		$dx = (int) floor( ( $C - $nw ) / 2 ); $dy = (int) floor( ( $C - $nh ) / 2 );
+		imagecopyresampled( $canvas, $flat, $dx, $dy, $x0, $y0, $nw, $nh, $bw, $bh );
+		imagedestroy( $flat );
+		return $canvas;
+	}
+
+	/** Valida el lienzo: medidas exactas y margen mínimo respetado. */
+	private static function validate_canvas( $canvas, $s ) {
+		$C = (int) $s['canvas'];
+		if ( imagesx( $canvas ) !== $C || imagesy( $canvas ) !== $C ) { return new WP_Error( 'pr_imged_dims', 'El lienzo generado no mide ' . $C . '×' . $C . '.' ); }
+		$check = self::analyze_gd( $canvas, $C, $C, $s, false );
+		if ( empty( $check['bbox'] ) ) { return new WP_Error( 'pr_imged_empty', 'El resultado parece vacío; no se aplica.' ); }
+		list( $x0, $y0, $x1, $y1 ) = $check['bbox'];
+		$margin = min( $x0, $y0, $C - 1 - $x1, $C - 1 - $y1 );
+		// La medida reducida tiene ±3 px de error; el margen real lo garantiza la construcción.
+		if ( $margin + 4 < (int) $s['margin'] ) { return new WP_Error( 'pr_imged_margin', 'El resultado no respeta el margen mínimo (' . (int) $margin . ' px).' ); }
+		return true;
+	}
+
+	/** Codifica a archivo temporal en el formato elegido, con reserva opcional. */
+	private static function encode( $canvas, $s, $basename ) {
+		require_once ABSPATH . 'wp-admin/includes/file.php';
+		$tries = array( $s['format'] );
+		if ( $s['format'] === 'avif' && $s['fallback'] !== 'none' ) { $tries[] = $s['fallback']; }
+		$errors = array();
+		foreach ( $tries as $fmt ) {
+			$ext  = $fmt === 'jpeg' ? 'jpg' : $fmt;
+			$mime = 'image/' . $fmt;
+			$tmp  = wp_tempnam( $basename . '.' . $ext );
+			if ( ! $tmp ) { return new WP_Error( 'pr_imged_tmp', 'No se pudo crear un archivo temporal.' ); }
+			$path = $tmp . '.' . $ext; @unlink( $tmp );
+			$ok = false; $err = '';
+			try {
+				if ( $fmt === 'avif' ) {
+					if ( ! function_exists( 'imageavif' ) ) { $err = 'GD sin imageavif()'; }
+					else { $ok = @imageavif( $canvas, $path, (int) $s['quality'], 6 ); }
+				} elseif ( $fmt === 'webp' ) {
+					if ( ! function_exists( 'imagewebp' ) ) { $err = 'GD sin imagewebp()'; }
+					else { $ok = @imagewebp( $canvas, $path, (int) $s['quality'] ); }
+				} else {
+					$ok = @imagejpeg( $canvas, $path, max( 80, (int) $s['quality'] ) );
+				}
+			} catch ( Throwable $e ) { $ok = false; $err = $e->getMessage(); }
+			// GD puede devolver true sin escribir un archivo válido: comprobar siempre.
+			$info = is_file( $path ) ? @getimagesize( $path ) : false;
+			if ( $ok && $info && ( $info['mime'] ?? '' ) === $mime && (int) $info[0] === (int) $s['canvas'] && (int) $info[1] === (int) $s['canvas'] && @filesize( $path ) > 100 ) {
+				return array( 'path' => $path, 'mime' => $mime, 'ext' => $ext, 'fallback' => $fmt !== $s['format'] );
+			}
+			if ( is_file( $path ) ) { @unlink( $path ); }
+			$errors[] = strtoupper( $fmt ) . ': ' . ( $err ?: 'el archivo generado no es válido' );
+		}
+		return new WP_Error( 'pr_imged_encode', 'No se pudo codificar la imagen (' . implode( ' · ', $errors ) . ').' );
+	}
+
+	/** Qué adjunto usar como fuente: siempre el ORIGINAL, nunca re-procesar una corrección. */
+	private static function source_for( $pid, $p ) {
+		$current = (int) $p->get_image_id( 'edit' );
+		$orig = (int) get_post_meta( $pid, self::M_ORIG, true );
+		$corr = (int) get_post_meta( $pid, self::M_CORR, true );
+		if ( $corr && $current === $corr && $orig && wp_attachment_is_image( $orig ) ) { return array( $orig, false ); }
+		return array( $current, true ); // true = esta imagen pasa a ser el «original» a conservar
+	}
+
+	/**
+	 * Corrige un producto. $force permite corregir casos de «Revisión manual» elegidos a mano.
+	 * Devuelve array( ok, message, new_id ).
+	 */
+	public static function fix_product( $pid, $force = false ) {
+		$p = wc_get_product( $pid );
+		if ( ! $p || $p->is_type( 'variation' ) ) { return new WP_Error( 'pr_imged_product', 'Producto no válido.' ); }
+		$s = self::settings();
+		list( $source, $is_new_original ) = self::source_for( $pid, $p );
+		if ( ! $source || ! wp_attachment_is_image( $source ) ) { return new WP_Error( 'pr_imged_noimg', 'Sin imagen principal válida: no hay nada que corregir.' ); }
+
+		$current = (int) $p->get_image_id( 'edit' );
+		$corr = (int) get_post_meta( $pid, self::M_CORR, true );
+		$bhash = self::build_hash( $s );
+		if ( $corr && $current === $corr && get_post_meta( $corr, '_pr_imged_build', true ) === $bhash ) {
+			self::diagnose_product( $pid, true );
+			return array( 'skipped' => true, 'message' => 'Ya estaba normalizada con los ajustes actuales.', 'id' => $corr );
+		}
+
+		$d = self::diagnose_product( $pid, true );
+		if ( ! $force && is_array( $d ) && in_array( $d['status'], array( 'manual', 'error', 'sin_imagen' ), true ) && $current === $source ) {
+			return new WP_Error( 'pr_imged_manual', 'Requiere revisión manual: ' . implode( '; ', (array) $d['reasons'] ) );
+		}
+
+		// Reutilizar una versión ya generada de la misma fuente con los mismos ajustes
+		// (imágenes compartidas por varios productos => un solo archivo nuevo).
+		$versions = get_post_meta( $source, self::M_VERS, true );
+		$versions = is_array( $versions ) ? $versions : array();
+		$new = 0; $note = '';
+		if ( ! empty( $versions[ $bhash ] ) && wp_attachment_is_image( (int) $versions[ $bhash ] ) ) {
+			$new = (int) $versions[ $bhash ];
+			$note = ' (reutiliza la versión ya generada de esta misma foto)';
+		}
+
+		if ( ! $new ) {
+			$diag = null;
+			$canvas = self::build_canvas( $source, $s, $diag );
+			if ( is_wp_error( $canvas ) ) { return $canvas; }
+			$valid = self::validate_canvas( $canvas, $s );
+			if ( is_wp_error( $valid ) ) { imagedestroy( $canvas ); return $valid; }
+			$sku = (string) $p->get_sku( 'edit' );
+			$base = sanitize_file_name( ( $sku !== '' ? $sku : 'producto-' . $pid ) . '-1080' );
+			$file = self::encode( $canvas, $s, $base );
+			imagedestroy( $canvas );
+			if ( is_wp_error( $file ) ) { return $file; }
+
+			require_once ABSPATH . 'wp-admin/includes/file.php';
+			require_once ABSPATH . 'wp-admin/includes/media.php';
+			require_once ABSPATH . 'wp-admin/includes/image.php';
+			$upload = array( 'name' => $base . '.' . $file['ext'], 'type' => $file['mime'], 'tmp_name' => $file['path'], 'error' => 0, 'size' => (int) @filesize( $file['path'] ) );
+			$new = media_handle_sideload( $upload, $pid, 'Imagen normalizada 1080 — ' . ( $sku !== '' ? $sku : $p->get_name( 'edit' ) ) );
+			if ( is_wp_error( $new ) ) { if ( is_file( $file['path'] ) ) { @unlink( $file['path'] ); } return $new; }
+			$new = (int) $new;
+			$saved = get_attached_file( $new );
+			$info = $saved && is_file( $saved ) ? @getimagesize( $saved ) : false;
+			if ( get_post_mime_type( $new ) !== $file['mime'] || ! $info || (int) $info[0] !== (int) $s['canvas'] || (int) $info[1] !== (int) $s['canvas'] ) {
+				// Solo se elimina el adjunto recién creado e inválido; nunca el original.
+				wp_delete_attachment( $new, true );
+				return new WP_Error( 'pr_imged_saved', 'WordPress no conservó la imagen generada correctamente; no se ha cambiado nada.' );
+			}
+			update_post_meta( $new, self::M_GEN, 1 );
+			update_post_meta( $new, '_pr_imged_source_id', $source );
+			update_post_meta( $new, '_pr_imged_build', $bhash );
+			$alt = get_post_meta( $source, '_wp_attachment_image_alt', true );
+			if ( $alt !== '' ) { update_post_meta( $new, '_wp_attachment_image_alt', $alt ); }
+			$versions[ $bhash ] = $new;
+			update_post_meta( $source, self::M_VERS, $versions );
+			if ( ! empty( $file['fallback'] ) ) { $note .= ' AVISO: AVIF falló; guardada como ' . strtoupper( $file['ext'] ) . '.'; }
+		}
+
+		// Sustituir la imagen principal SOLO tras validar el archivo.
+		self::$writing = true;
+		try {
+			$p->set_image_id( $new );
+			$p->save();
+		} finally {
+			self::$writing = false;
+		}
+		clean_post_cache( $pid );
+		if ( function_exists( 'wc_delete_product_transients' ) ) { wc_delete_product_transients( $pid ); }
+		if ( (int) get_post_thumbnail_id( $pid ) !== $new ) {
+			return new WP_Error( 'pr_imged_assign', 'La imagen se generó (adjunto ' . $new . ') pero WooCommerce no la asignó.' );
+		}
+		if ( $is_new_original ) { update_post_meta( $pid, self::M_ORIG, $source ); }
+		update_post_meta( $pid, self::M_CORR, $new );
+		update_post_meta( $pid, '_pr_imged_corrected_at', time() );
+		self::diagnose_product( $pid, true );
+		do_action( 'pr_imged_image_changed', $pid, $new, $source );
+		$msg = 'Normalizada a ' . (int) $s['canvas'] . '×' . (int) $s['canvas'] . ' (adjunto ' . $new . '; original ' . $source . ' conservado).' . $note;
+		self::log( $pid, 'corregir', true, $msg );
+		return array( 'skipped' => false, 'message' => $msg, 'id' => $new );
+	}
+
+	public static function restore_product( $pid ) {
+		$p = wc_get_product( $pid );
+		if ( ! $p ) { return new WP_Error( 'pr_imged_product', 'Producto no válido.' ); }
+		$orig = (int) get_post_meta( $pid, self::M_ORIG, true );
+		if ( ! $orig || ! wp_attachment_is_image( $orig ) ) { return new WP_Error( 'pr_imged_noorig', 'No hay imagen original guardada para este producto.' ); }
+		self::$writing = true;
+		try { $p->set_image_id( $orig ); $p->save(); } finally { self::$writing = false; }
+		clean_post_cache( $pid );
+		if ( function_exists( 'wc_delete_product_transients' ) ) { wc_delete_product_transients( $pid ); }
+		if ( (int) get_post_thumbnail_id( $pid ) !== $orig ) { return new WP_Error( 'pr_imged_assign', 'WooCommerce no aceptó la restauración.' ); }
+		delete_post_meta( $pid, self::M_CORR );
+		delete_post_meta( $pid, self::M_ORIG );
+		self::diagnose_product( $pid, true );
+		do_action( 'pr_imged_image_changed', $pid, $orig, 0 );
+		self::log( $pid, 'restaurar', true, 'Restaurada la imagen original (adjunto ' . $orig . '). La versión normalizada sigue en Medios.' );
+		return true;
+	}
+
+	/* =========================================================
+	 * 5. PROTECCIÓN FRENTE A IMPORTADORES
+	 * Mientras un producto muestra su imagen corregida, ningún proceso automático
+	 * (cron, WP-CLI, AJAX de importadores como «Reparar» de Makito) puede cambiar
+	 * su _thumbnail_id. Los cambios manuales del administrador sí se permiten.
+	 * ========================================================= */
+	private static function automated_context() {
+		if ( ( defined( 'DOING_CRON' ) && DOING_CRON ) || ( defined( 'WP_CLI' ) && WP_CLI ) ) { return 'cron/CLI'; }
+		if ( wp_doing_ajax() ) {
+			$action = isset( $_REQUEST['action'] ) ? sanitize_key( wp_unslash( $_REQUEST['action'] ) ) : '';
+			$manual = (array) apply_filters( 'pr_imged_manual_ajax_actions', array( 'set-post-thumbnail', 'inline-save', 'save-attachment', 'save-attachment-compat' ) );
+			if ( strpos( $action, 'pr_imged_' ) === 0 || in_array( $action, $manual, true ) ) { return ''; }
+			return 'AJAX «' . $action . '»';
+		}
+		if ( is_admin() && isset( $_GET['page'] ) ) {
+			$page = sanitize_key( wp_unslash( $_GET['page'] ) );
+			$importers = (array) apply_filters( 'pr_imged_importer_pages', array( 'pr-makito-importador', 'stricker-test-importer', 'pr-cifra-pk02', 'pr-cifra-pk02-woo', 'pr-pk01-csv' ) );
+			if ( in_array( $page, $importers, true ) ) { return 'importador «' . $page . '»'; }
+		}
+		return '';
+	}
+	private static function guard( $object_id, $new_value = null ) {
+		if ( self::$writing ) { return false; }
+		$s = self::settings();
+		if ( empty( $s['protect'] ) ) { return false; }
+		$corr = (int) get_post_meta( $object_id, self::M_CORR, true );
+		if ( ! $corr ) { return false; }
+		if ( (int) get_post_meta( $object_id, '_thumbnail_id', true ) !== $corr ) { return false; } // ya no está activa
+		if ( $new_value !== null && (int) $new_value === $corr ) { return false; }
+		$ctx = self::automated_context();
+		if ( $ctx === '' ) { return false; }
+		if ( empty( self::$blocked_logged[ $object_id ] ) ) {
+			self::$blocked_logged[ $object_id ] = 1;
+			self::log( $object_id, 'protección', true, 'Bloqueado: ' . $ctx . ' intentó sustituir la imagen corregida.' );
+		}
+		return true;
+	}
+	public static function guard_update( $check, $object_id, $meta_key, $meta_value, $prev_value ) {
+		if ( $meta_key !== '_thumbnail_id' ) { return $check; }
+		return self::guard( $object_id, $meta_value ) ? true : $check;
+	}
+	public static function guard_add( $check, $object_id, $meta_key, $meta_value, $unique ) {
+		if ( $meta_key !== '_thumbnail_id' ) { return $check; }
+		return self::guard( $object_id, $meta_value ) ? true : $check;
+	}
+	public static function guard_delete( $check, $object_id, $meta_key, $meta_value, $delete_all ) {
+		if ( $meta_key !== '_thumbnail_id' || $delete_all ) { return $check; }
+		return self::guard( $object_id, null ) ? true : $check;
+	}
+
+	/* =========================================================
+	 * 6. AJAX
+	 * ========================================================= */
+	private static function product_query_ids( $offset, $limit ) {
+		return get_posts( array( 'post_type' => 'product', 'post_status' => array( 'publish', 'draft', 'pending', 'private', 'future' ), 'fields' => 'ids', 'orderby' => 'ID', 'order' => 'ASC', 'posts_per_page' => $limit, 'offset' => $offset, 'no_found_rows' => true, 'suppress_filters' => true ) );
+	}
+	private static function product_total() {
+		global $wpdb;
+		return (int) $wpdb->get_var( "SELECT COUNT(*) FROM {$wpdb->posts} WHERE post_type='product' AND post_status IN ('publish','draft','pending','private','future')" );
+	}
+
+	public static function ajax_scan_start() {
+		self::check_ajax();
+		$scan = get_option( self::OPT_SCAN, array() );
+		if ( ! empty( $scan['running'] ) && empty( $_POST['restart'] ) ) {
+			wp_send_json_success( array( 'resumed' => true, 'offset' => (int) $scan['offset'], 'total' => (int) $scan['total'] ) );
+		}
+		$scan = array( 'running' => 1, 'offset' => 0, 'total' => self::product_total(), 'full' => ! empty( $_POST['full'] ) ? 1 : 0, 'started' => time() );
+		update_option( self::OPT_SCAN, $scan, false );
+		wp_send_json_success( array( 'resumed' => false, 'offset' => 0, 'total' => $scan['total'] ) );
+	}
+
+	public static function ajax_scan_step() {
+		self::check_ajax();
+		$scan = get_option( self::OPT_SCAN, array() );
+		if ( empty( $scan['running'] ) ) { wp_send_json_error( array( 'message' => 'No hay ningún análisis en curso.' ) ); }
+		if ( get_transient( 'pr_imged_scan_lock' ) ) { wp_send_json_error( array( 'message' => 'Otro lote se está analizando. Reintentando…', 'busy' => true ), 409 ); }
+		set_transient( 'pr_imged_scan_lock', 1, 90 );
+		$s = self::settings();
+		$ids = self::product_query_ids( (int) $scan['offset'], (int) $s['scan_batch'] );
+		$errors = array();
+		foreach ( $ids as $pid ) {
+			try {
+				$d = self::diagnose_product( (int) $pid, ! empty( $scan['full'] ) );
+				if ( is_array( $d ) && $d['status'] === 'error' ) { $errors[] = '#' . $pid . ': ' . implode( '; ', (array) $d['reasons'] ); }
+			} catch ( Throwable $e ) {
+				update_post_meta( $pid, self::M_STATUS, 'error' );
+				update_post_meta( $pid, self::M_DIAG, array( 'status' => 'error', 'reasons' => array( $e->getMessage() ), 'source_id' => -1, 'hash' => '', 'time' => time() ) );
+				$errors[] = '#' . $pid . ': ' . $e->getMessage();
+			}
+		}
+		$scan['offset'] = (int) $scan['offset'] + count( $ids );
+		$done = count( $ids ) < (int) $s['scan_batch'] || $scan['offset'] >= (int) $scan['total'];
+		if ( $done ) { $scan['running'] = 0; $scan['finished'] = time(); }
+		update_option( self::OPT_SCAN, $scan, false );
+		delete_transient( 'pr_imged_scan_lock' );
+		wp_send_json_success( array( 'offset' => $scan['offset'], 'total' => (int) $scan['total'], 'done' => $done, 'errors' => $errors, 'counts' => self::counts() ) );
+	}
+
+	public static function ajax_scan_cancel() {
+		self::check_ajax();
+		$scan = get_option( self::OPT_SCAN, array() );
+		$scan['running'] = 0;
+		update_option( self::OPT_SCAN, $scan, false );
+		delete_transient( 'pr_imged_scan_lock' );
+		wp_send_json_success( array( 'message' => 'Análisis detenido. Los resultados ya obtenidos se conservan.' ) );
+	}
+
+	/** Vista previa en memoria (no guarda nada). */
+	public static function ajax_test() {
+		self::check_ajax();
+		$q = sanitize_text_field( wp_unslash( $_POST['q'] ?? '' ) );
+		$ids = self::find_products( $q );
+		if ( ! $ids ) { wp_send_json_error( array( 'message' => 'No se encontró ningún producto con ese SKU, ID o nombre.' ) ); }
+		if ( count( $ids ) > 1 ) {
+			$list = array();
+			foreach ( array_slice( $ids, 0, 15 ) as $id ) { $p = wc_get_product( $id ); if ( $p ) { $list[] = array( 'id' => $id, 'name' => $p->get_name( 'edit' ), 'sku' => $p->get_sku( 'edit' ) ); } }
+			wp_send_json_success( array( 'choose' => $list ) );
+		}
+		$pid = (int) $ids[0];
+		$p = wc_get_product( $pid );
+		$s = self::settings();
+		$d = self::diagnose_product( $pid, true );
+		list( $source ) = self::source_for( $pid, $p );
+		$current = (int) $p->get_image_id( 'edit' );
+		$out = array(
+			'id' => $pid, 'name' => $p->get_name( 'edit' ), 'sku' => $p->get_sku( 'edit' ), 'supplier' => self::supplier( $p ),
+			'edit' => get_edit_post_link( $pid, 'raw' ),
+			'status' => $d['status'] ?? 'error', 'status_label' => self::status_label( $d['status'] ?? 'error' ),
+			'reasons' => array_values( (array) ( $d['reasons'] ?? array() ) ), 'notes' => array_values( (array) ( $d['notes'] ?? array() ) ),
+			'dims' => isset( $d['w'] ) ? $d['w'] . '×' . $d['h'] : '—',
+			'margin' => isset( $d['margin'] ) ? $d['margin'] : null, 'fill' => $d['fill'] ?? null,
+			'before' => $current ? wp_get_attachment_image_url( $current, 'large' ) : '',
+			'original' => ( $source && $source !== $current ) ? wp_get_attachment_image_url( $source, 'large' ) : '',
+			'has_original' => (bool) get_post_meta( $pid, self::M_ORIG, true ),
+			'after' => '', 'after_error' => '',
+		);
+		if ( $source && wp_attachment_is_image( $source ) ) {
+			$diag = null;
+			$canvas = self::build_canvas( $source, $s, $diag );
+			if ( is_wp_error( $canvas ) ) { $out['after_error'] = $canvas->get_error_message(); }
+			else {
+				$small = imagecreatetruecolor( 420, 420 );
+				imagecopyresampled( $small, $canvas, 0, 0, 0, 0, 420, 420, imagesx( $canvas ), imagesy( $canvas ) );
+				imagedestroy( $canvas );
+				ob_start(); imagejpeg( $small, null, 85 ); $jpg = ob_get_clean();
+				imagedestroy( $small );
+				$out['after'] = 'data:image/jpeg;base64,' . base64_encode( $jpg );
+				if ( ! empty( $diag['scale'] ) ) { $out['notes'][] = 'Escala aplicada al objeto: ×' . number_format_i18n( $diag['scale'], 2 ); }
+			}
+		}
+		wp_send_json_success( $out );
+	}
+
+	public static function ajax_fix_one() {
+		self::check_ajax();
+		$pid = absint( $_POST['pid'] ?? 0 );
+		if ( get_transient( 'pr_imged_fix_lock_' . $pid ) ) { wp_send_json_error( array( 'message' => 'Este producto ya se está procesando.' ), 409 ); }
+		set_transient( 'pr_imged_fix_lock_' . $pid, 1, 120 );
+		try { $r = self::fix_product( $pid, true ); } catch ( Throwable $e ) { $r = new WP_Error( 'pr_imged_ex', $e->getMessage() ); }
+		delete_transient( 'pr_imged_fix_lock_' . $pid );
+		if ( is_wp_error( $r ) ) { self::log( $pid, 'corregir', false, $r->get_error_message() ); wp_send_json_error( array( 'message' => $r->get_error_message() ) ); }
+		update_option( self::OPT_TEST, 1, false ); // Habilita «Corregir todas» tras una prueba satisfactoria.
+		wp_send_json_success( array( 'message' => $r['message'] ) );
+	}
+
+	public static function ajax_fix_start() {
+		self::check_ajax();
+		$job = get_option( self::OPT_JOB, array() );
+		if ( ! empty( $job['ids'] ) && (int) $job['done'] < count( $job['ids'] ) ) {
+			wp_send_json_error( array( 'message' => 'Hay una corrección pendiente (' . (int) $job['done'] . ' de ' . count( $job['ids'] ) . '). Reanúdala o cancélala primero.', 'pending' => true ) );
+		}
+		$all = ! empty( $_POST['all'] );
+		if ( $all ) {
+			if ( ! get_option( self::OPT_TEST ) ) { wp_send_json_error( array( 'message' => 'Primero corrige un producto de prueba con «Probar un producto».' ) ); }
+			$ids = get_posts( array( 'post_type' => 'product', 'post_status' => array( 'publish', 'draft', 'pending', 'private', 'future' ), 'fields' => 'ids', 'posts_per_page' => -1, 'orderby' => 'ID', 'order' => 'ASC', 'meta_key' => self::M_STATUS, 'meta_value' => 'ajuste', 'no_found_rows' => true ) );
+			$force = false; // «Revisión manual» NUNCA entra en la corrección masiva.
+		} else {
+			$ids = array_map( 'absint', (array) wp_unslash( $_POST['ids'] ?? array() ) );
+			$force = true; // Selección explícita del administrador.
+		}
+		$ids = array_values( array_unique( array_filter( $ids ) ) );
+		if ( ! $ids ) { wp_send_json_error( array( 'message' => 'No hay productos que corregir.' ) ); }
+		$job = array( 'ids' => $ids, 'done' => 0, 'ok' => 0, 'err' => 0, 'skip' => 0, 'force' => $force ? 1 : 0, 'started' => time() );
+		update_option( self::OPT_JOB, $job, false );
+		self::log( 0, 'lote', true, 'Inicio de corrección ' . ( $all ? 'de TODAS las detectadas' : 'de seleccionadas' ) . ': ' . count( $ids ) . ' productos.' );
+		wp_send_json_success( array( 'total' => count( $ids ) ) );
+	}
+
+	public static function ajax_fix_step() {
+		self::check_ajax();
+		$job = get_option( self::OPT_JOB, array() );
+		if ( empty( $job['ids'] ) ) { wp_send_json_error( array( 'message' => 'No hay ninguna corrección en curso.' ) ); }
+		$total = count( $job['ids'] );
+		if ( (int) $job['done'] >= $total ) { wp_send_json_success( array( 'done' => true, 'processed' => $total, 'total' => $total, 'items' => array() ) ); }
+		if ( get_transient( 'pr_imged_fix_lock' ) ) { wp_send_json_error( array( 'message' => 'Otro lote sigue en curso. Reintentando…', 'busy' => true ), 409 ); }
+		set_transient( 'pr_imged_fix_lock', 1, 120 );
+		$items = array();
+		$per = 2; // Lotes pequeños: cada imagen grande puede tardar varios segundos.
+		for ( $i = 0; $i < $per && (int) $job['done'] < $total; $i++ ) {
+			$pid = (int) $job['ids'][ (int) $job['done'] ];
+			$p = wc_get_product( $pid );
+			$label = $p ? ( $p->get_sku( 'edit' ) ?: $p->get_name( 'edit' ) ) : '#' . $pid;
+			try { $r = self::fix_product( $pid, ! empty( $job['force'] ) ); } catch ( Throwable $e ) { $r = new WP_Error( 'pr_imged_ex', $e->getMessage() ); }
+			if ( is_wp_error( $r ) ) { $job['err']++; self::log( $pid, 'corregir', false, $r->get_error_message() ); $items[] = array( 'ok' => false, 'label' => $label, 'message' => $r->get_error_message() ); }
+			elseif ( ! empty( $r['skipped'] ) ) { $job['skip']++; $items[] = array( 'ok' => true, 'label' => $label, 'message' => $r['message'] ); }
+			else { $job['ok']++; $items[] = array( 'ok' => true, 'label' => $label, 'message' => $r['message'] ); }
+			$job['done'] = (int) $job['done'] + 1;
+			update_option( self::OPT_JOB, $job, false ); // Persistir tras cada producto: reanudable.
+		}
+		delete_transient( 'pr_imged_fix_lock' );
+		$done = (int) $job['done'] >= $total;
+		if ( $done ) { self::log( 0, 'lote', true, 'Fin: ' . (int) $job['ok'] . ' corregidas, ' . (int) $job['skip'] . ' sin cambios, ' . (int) $job['err'] . ' errores.' ); }
+		wp_send_json_success( array( 'done' => $done, 'processed' => (int) $job['done'], 'total' => $total, 'ok' => (int) $job['ok'], 'err' => (int) $job['err'], 'skip' => (int) $job['skip'], 'items' => $items, 'counts' => self::counts() ) );
+	}
+
+	public static function ajax_fix_cancel() {
+		self::check_ajax();
+		delete_option( self::OPT_JOB );
+		delete_transient( 'pr_imged_fix_lock' );
+		self::log( 0, 'lote', true, 'Corrección cancelada por el usuario. Los productos ya corregidos se conservan.' );
+		wp_send_json_success( array( 'message' => 'Cancelado. Lo ya corregido se mantiene (puedes restaurarlo).' ) );
+	}
+
+	public static function ajax_restore() {
+		self::check_ajax();
+		$pid = absint( $_POST['pid'] ?? 0 );
+		$r = self::restore_product( $pid );
+		if ( is_wp_error( $r ) ) { self::log( $pid, 'restaurar', false, $r->get_error_message() ); wp_send_json_error( array( 'message' => $r->get_error_message() ) ); }
+		wp_send_json_success( array( 'message' => 'Imagen original restaurada.' ) );
+	}
+
+	public static function ajax_avif_test() {
+		self::check_ajax();
+		$s = self::settings();
+		$gd = function_exists( 'gd_info' ) ? gd_info() : array();
+		$parts = array( 'PHP ' . PHP_VERSION, 'GD AVIF: ' . ( ! empty( $gd['AVIF Support'] ) ? 'Sí' : 'No' ), 'imageavif(): ' . ( function_exists( 'imageavif' ) ? 'Sí' : 'No' ), 'imagecreatefromavif(): ' . ( function_exists( 'imagecreatefromavif' ) ? 'Sí' : 'No' ) );
+		$c = imagecreatetruecolor( (int) $s['canvas'], (int) $s['canvas'] );
+		imagefill( $c, 0, 0, imagecolorallocate( $c, 255, 255, 255 ) );
+		imagefilledrectangle( $c, 300, 300, 780, 780, imagecolorallocate( $c, 40, 110, 180 ) );
+		$r = self::encode( $c, $s, 'pr-imged-prueba' );
+		imagedestroy( $c );
+		if ( is_wp_error( $r ) ) { $parts[] = 'Resultado: ERROR — ' . $r->get_error_message(); }
+		else { $parts[] = 'Resultado: OK, ' . strtoupper( $r['ext'] ) . ' ' . (int) @filesize( $r['path'] ) . ' bytes' . ( $r['fallback'] ? ' (formato de reserva)' : '' ); @unlink( $r['path'] ); }
+		wp_send_json_success( array( 'message' => implode( ' | ', $parts ) ) );
+	}
+
+	/* =========================================================
+	 * 7. PANTALLA
+	 * ========================================================= */
+	public static function counts() {
+		global $wpdb;
+		$rows = $wpdb->get_results( "SELECT pm.meta_value s, COUNT(*) c FROM {$wpdb->postmeta} pm JOIN {$wpdb->posts} p ON p.ID=pm.post_id WHERE pm.meta_key='" . self::M_STATUS . "' AND p.post_type='product' AND p.post_status IN ('publish','draft','pending','private','future') GROUP BY pm.meta_value" );
+		$c = array( 'ajuste' => 0, 'ok' => 0, 'manual' => 0, 'sin_imagen' => 0, 'error' => 0, 'corregida' => 0 );
+		foreach ( (array) $rows as $r ) { $c[ $r->s ] = (int) $r->c; }
+		$c['analizados'] = array_sum( $c );
+		return $c;
+	}
+
+	private static function handle_settings_post() {
+		if ( empty( $_POST['pr_imged_settings'] ) ) { return ''; }
+		check_admin_referer( self::NONCE . '_settings' );
+		$in = wp_unslash( $_POST );
+		$new = array(
+			'margin' => absint( $in['margin'] ?? 20 ), 'min_fill' => absint( $in['min_fill'] ?? 85 ), 'white_tol' => absint( $in['white_tol'] ?? 242 ),
+			'max_upscale' => (float) str_replace( ',', '.', (string) ( $in['max_upscale'] ?? 3 ) ), 'format' => sanitize_key( $in['format'] ?? 'avif' ),
+			'quality' => absint( $in['quality'] ?? 80 ), 'fallback' => sanitize_key( $in['fallback'] ?? 'none' ), 'scan_batch' => absint( $in['scan_batch'] ?? 10 ),
+			'protect' => empty( $in['protect'] ) ? 0 : 1,
+		);
+		update_option( self::OPT_SET, $new, false );
+		return 'Ajustes guardados. Si has cambiado margen, ocupación o tolerancia, vuelve a pulsar «1. Detectar imágenes».';
+	}
+
+	public static function page() {
+		if ( ! self::can() ) { wp_die( 'Permisos insuficientes.' ); }
+		echo '<div class="wrap pr-imged"><h1>Editor de imágenes de producto</h1>';
+		if ( ! class_exists( 'WooCommerce' ) ) { echo '<div class="notice notice-error"><p>WooCommerce no está activo.</p></div></div>'; return; }
+		$notice = self::handle_settings_post();
+		if ( $notice ) { echo '<div class="notice notice-success is-dismissible"><p>' . esc_html( $notice ) . '</p></div>'; }
+		if ( ! function_exists( 'imagecreatetruecolor' ) ) { echo '<div class="notice notice-error"><p>El servidor no tiene GD; esta herramienta no puede funcionar.</p></div>'; }
+
+		$s = self::settings();
+		$c = self::counts();
+		$scan = get_option( self::OPT_SCAN, array() );
+		$job = get_option( self::OPT_JOB, array() );
+		$job_pending = ! empty( $job['ids'] ) && (int) $job['done'] < count( $job['ids'] );
+		$tested = (bool) get_option( self::OPT_TEST );
+		$base = admin_url( 'tools.php?page=' . self::SLUG );
+
+		echo '<p class="pr-intro">Normaliza la <strong>imagen principal</strong> a un archivo de <strong>' . (int) $s['canvas'] . '×' . (int) $s['canvas'] . ' px</strong> con fondo blanco y al menos <strong>' . (int) $s['margin'] . ' px</strong> de margen <em>dentro de la imagen</em>. Los originales no se borran ni se sobrescriben: puedes restaurarlos cuando quieras.</p>';
+
+		// Resumen
+		echo '<div class="pr-cards">';
+		$cards = array( 'analizados' => 'Analizados', 'ajuste' => 'Necesitan ajuste', 'ok' => 'Correctos', 'corregida' => 'Corregidos', 'manual' => 'Revisión manual', 'sin_imagen' => 'Sin imagen', 'error' => 'Errores' );
+		foreach ( $cards as $k => $label ) {
+			$link = $k === 'analizados' ? add_query_arg( 'imged_status', 'todos', $base ) : add_query_arg( 'imged_status', $k, $base );
+			echo '<a class="pr-card" href="' . esc_url( $link ) . '" style="border-top-color:' . esc_attr( $k === 'analizados' ? '#1d2327' : self::status_color( $k ) ) . '"><span class="n" data-count="' . esc_attr( $k ) . '">' . number_format_i18n( $c[ $k ] ?? 0 ) . '</span><span class="l">' . esc_html( $label ) . '</span></a>';
+		}
+		echo '</div>';
+
+		// Paso 1
+		echo '<div class="pr-box"><h2>1. Detectar imágenes que necesitan ajuste</h2>';
+		echo '<p>Analiza por lotes la imagen principal de todos los productos (simples y variables, importados o manuales). No cambia nada.</p>';
+		echo '<p><button type="button" class="button button-primary button-hero" id="pr-scan">1. Detectar imágenes</button> ';
+		echo '<label style="margin-left:10px"><input type="checkbox" id="pr-scan-full"> Volver a analizar también los ya revisados</label></p>';
+		$scan_pending = ! empty( $scan['running'] );
+		echo '<div id="pr-scan-progress" class="pr-progress"' . ( $scan_pending ? '' : ' hidden' ) . '><div class="bar"><span style="width:' . ( $scan_pending && ! empty( $scan['total'] ) ? (int) round( 100 * $scan['offset'] / max( 1, $scan['total'] ) ) : 0 ) . '%"></span></div><p class="txt">' . ( $scan_pending ? 'Análisis pendiente: ' . (int) $scan['offset'] . ' de ' . (int) $scan['total'] . '. ' : '' ) . '</p>';
+		echo '<button type="button" class="button" id="pr-scan-resume"' . ( $scan_pending ? '' : ' hidden' ) . '>Reanudar</button> <button type="button" class="button" id="pr-scan-cancel">Detener</button></div>';
+		if ( ! empty( $scan['finished'] ) ) { echo '<p class="description">Último análisis completo: ' . esc_html( wp_date( 'd/m/Y H:i', (int) $scan['finished'] ) ) . '.</p>'; }
+		echo '</div>';
+
+		// Prueba individual
+		echo '<div class="pr-box"><h2>Probar un producto</h2>';
+		echo '<p>Busca por SKU (padre o variación), ID o nombre para ver el <strong>antes / después</strong> sin guardar nada. Haz esto antes de corregir en masa.</p>';
+		echo '<p><input type="search" id="pr-test-q" class="regular-text" placeholder="Ej.: PK01xxxx, PK03xxxx o MUSSET"> <button type="button" class="button button-secondary" id="pr-test">Probar un producto</button></p>';
+		echo '<div id="pr-test-out"></div></div>';
+
+		// Tabla
+		$status = sanitize_key( wp_unslash( $_GET['imged_status'] ?? 'pendientes' ) );
+		$search = sanitize_text_field( wp_unslash( $_GET['imged_s'] ?? '' ) );
+		$paged  = max( 1, absint( $_GET['imged_paged'] ?? 1 ) );
+		$valid  = array( 'pendientes', 'todos', 'ajuste', 'manual', 'sin_imagen', 'error', 'corregida', 'ok' );
+		if ( ! in_array( $status, $valid, true ) ) { $status = 'pendientes'; }
+		$args = array( 'post_type' => 'product', 'post_status' => array( 'publish', 'draft', 'pending', 'private', 'future' ), 'posts_per_page' => self::PER_PAGE, 'paged' => $paged, 'orderby' => 'ID', 'order' => 'DESC' );
+		if ( $status === 'pendientes' ) { $args['meta_query'] = array( array( 'key' => self::M_STATUS, 'value' => array( 'ajuste', 'manual', 'sin_imagen', 'error' ), 'compare' => 'IN' ) ); }
+		elseif ( $status === 'todos' ) { $args['meta_query'] = array( array( 'key' => self::M_STATUS, 'compare' => 'EXISTS' ) ); }
+		else { $args['meta_query'] = array( array( 'key' => self::M_STATUS, 'value' => $status ) ); }
+		if ( $search !== '' ) { $found = self::find_products( $search ); $args['post__in'] = $found ? $found : array( 0 ); }
+		$q = new WP_Query( $args );
+
+		echo '<div class="pr-box"><h2>Resultados</h2>';
+		echo '<form method="get" class="pr-filters"><input type="hidden" name="page" value="' . esc_attr( self::SLUG ) . '">';
+		echo '<select name="imged_status">';
+		$opts = array( 'pendientes' => 'Pendientes (ajuste, manual, sin imagen, error)', 'ajuste' => 'Necesitan ajuste', 'manual' => 'Revisión manual', 'sin_imagen' => 'Sin imagen', 'error' => 'Errores', 'corregida' => 'Corregidas', 'ok' => 'Correctas', 'todos' => 'Todas las analizadas' );
+		foreach ( $opts as $k => $l ) { echo '<option value="' . esc_attr( $k ) . '"' . selected( $status, $k, false ) . '>' . esc_html( $l ) . '</option>'; }
+		echo '</select> <input type="search" name="imged_s" value="' . esc_attr( $search ) . '" placeholder="Buscar SKU o nombre"> <button class="button">Filtrar</button></form>';
+
+		if ( ! $q->have_posts() ) {
+			echo '<p>' . ( $c['analizados'] ? 'No hay productos en este filtro.' : 'Aún no se ha analizado ningún producto: pulsa «1. Detectar imágenes».' ) . '</p>';
+		} else {
+			// Imágenes compartidas (por otros productos o variaciones) en esta página.
+			$thumb_ids = array();
+			foreach ( $q->posts as $post ) { $t = (int) get_post_thumbnail_id( $post->ID ); if ( $t ) { $thumb_ids[ $t ] = $t; } }
+			$shared = array();
+			if ( $thumb_ids ) {
+				global $wpdb;
+				$in = implode( ',', array_map( 'intval', $thumb_ids ) );
+				foreach ( (array) $wpdb->get_results( "SELECT meta_value v, COUNT(*) n FROM {$wpdb->postmeta} WHERE meta_key='_thumbnail_id' AND meta_value IN ($in) GROUP BY meta_value" ) as $r ) { $shared[ (int) $r->v ] = (int) $r->n; }
+			}
+			echo '<p class="pr-actions"><label><input type="checkbox" id="pr-check-all"> Seleccionar todos los de esta página <small>(excepto «Revisión manual», que se marcan a mano tras ver la vista previa)</small></label></p>';
+			echo '<table class="widefat striped pr-table"><thead><tr><th class="check-column"></th><th>Imagen</th><th>Producto</th><th>SKU</th><th>Proveedor</th><th>Medidas</th><th>Margen</th><th>Ocupación</th><th>Motivo</th><th>Estado</th><th>Acciones</th></tr></thead><tbody>';
+			foreach ( $q->posts as $post ) {
+				$p = wc_get_product( $post->ID );
+				if ( ! $p ) { continue; }
+				$d = get_post_meta( $post->ID, self::M_DIAG, true );
+				$d = is_array( $d ) ? $d : array();
+				$st = (string) get_post_meta( $post->ID, self::M_STATUS, true );
+				$img = (int) $p->get_image_id( 'edit' );
+				$has_orig = (bool) get_post_meta( $post->ID, self::M_ORIG, true );
+				$selectable = in_array( $st, array( 'ajuste', 'manual', 'corregida', 'ok' ), true ) && $img;
+				echo '<tr data-pid="' . (int) $post->ID . '">';
+				echo '<th class="check-column">' . ( $selectable ? '<input type="checkbox" class="pr-row" value="' . (int) $post->ID . '" data-status="' . esc_attr( $st ) . '">' : '' ) . '</th>';
+				echo '<td>' . ( $img ? wp_get_attachment_image( $img, array( 60, 60 ), false, array( 'style' => 'width:60px;height:60px;object-fit:contain;background:#fff;border:1px solid #dcdcde' ) ) : '—' ) . '</td>';
+				echo '<td><a href="' . esc_url( get_edit_post_link( $post->ID ) ) . '"><strong>' . esc_html( $p->get_name( 'edit' ) ) . '</strong></a>' . ( $post->post_status !== 'publish' ? ' <small>(' . esc_html( $post->post_status ) . ')</small>' : '' ) . '</td>';
+				echo '<td><code>' . esc_html( $p->get_sku( 'edit' ) ?: '—' ) . '</code></td>';
+				echo '<td>' . esc_html( self::supplier( $p ) ) . '</td>';
+				echo '<td>' . ( isset( $d['w'] ) ? (int) $d['w'] . '×' . (int) $d['h'] : '—' ) . '</td>';
+				echo '<td>' . ( isset( $d['margin'] ) && $d['margin'] !== null && ! empty( $d['confident'] ) ? (int) $d['margin'] . ' px' : '—' ) . '</td>';
+				echo '<td>' . ( isset( $d['fill'] ) && $d['fill'] !== null && ! empty( $d['confident'] ) ? esc_html( number_format_i18n( $d['fill'], 0 ) ) . ' %' : '—' ) . '</td>';
+				$motivo = implode( '; ', (array) ( $d['reasons'] ?? array() ) );
+				if ( ! empty( $d['notes'] ) ) { $motivo .= ( $motivo ? ' · ' : '' ) . '<em>' . esc_html( implode( '; ', (array) $d['notes'] ) ) . '</em>'; $motivo = wp_kses( $motivo, array( 'em' => array() ) ); } else { $motivo = esc_html( $motivo ); }
+				if ( $img && ! empty( $shared[ $img ] ) && $shared[ $img ] > 1 ) { $motivo .= '<br><small>Foto original compartida por ' . (int) $shared[ $img ] . ' fichas/variaciones: no se modifica para las demás.</small>'; }
+				echo '<td style="max-width:280px">' . $motivo . '</td>';
+				echo '<td><span class="pr-badge" style="background:' . esc_attr( self::status_color( $st ) ) . '">' . esc_html( self::status_label( $st ) ) . '</span></td>';
+				echo '<td><button type="button" class="button button-small pr-preview" data-q="' . (int) $post->ID . '">Antes / después</button>' . ( $has_orig ? ' <button type="button" class="button button-small pr-restore" data-pid="' . (int) $post->ID . '">Restaurar original</button>' : '' ) . '</td>';
+				echo '</tr>';
+			}
+			echo '</tbody></table>';
+			$pages = (int) $q->max_num_pages;
+			if ( $pages > 1 ) {
+				echo '<div class="tablenav"><div class="tablenav-pages">' . paginate_links( array( 'base' => add_query_arg( 'imged_paged', '%#%' ), 'format' => '', 'current' => $paged, 'total' => $pages ) ) . '</div></div>';
+			}
+		}
+
+		// Paso 2
+		echo '<div class="pr-fix"><button type="button" class="button button-primary button-hero" id="pr-fix-selected">2. Corregir seleccionadas</button> ';
+		echo '<button type="button" class="button" id="pr-fix-all"' . ( $tested && ! $job_pending ? '' : ' disabled' ) . '>Corregir todas las detectadas (' . number_format_i18n( $c['ajuste'] ) . ')</button>';
+		if ( ! $tested ) { echo ' <span class="description">Se activa después de corregir con éxito un producto de prueba.</span>'; }
+		echo '<p class="description">«Corregir todas» incluye solo «Necesita ajuste». Los casos de «Revisión manual» solo se corrigen si los marcas tú uno a uno.</p>';
+		echo '<div id="pr-fix-progress" class="pr-progress"' . ( $job_pending ? '' : ' hidden' ) . '><div class="bar"><span style="width:' . ( $job_pending ? (int) round( 100 * $job['done'] / max( 1, count( $job['ids'] ) ) ) : 0 ) . '%"></span></div><p class="txt">' . ( $job_pending ? 'Corrección pendiente: ' . (int) $job['done'] . ' de ' . count( $job['ids'] ) . '.' : '' ) . '</p>';
+		echo '<button type="button" class="button" id="pr-fix-resume"' . ( $job_pending ? '' : ' hidden' ) . '>Reanudar</button> <button type="button" class="button" id="pr-fix-cancel">Cancelar</button><ul class="pr-results"></ul></div>';
+		echo '</div></div>';
+
+		// Ajustes avanzados (plegados)
+		echo '<details class="pr-box"><summary><strong>Ajustes avanzados</strong></summary><form method="post">';
+		wp_nonce_field( self::NONCE . '_settings' );
+		echo '<input type="hidden" name="pr_imged_settings" value="1"><table class="form-table">';
+		echo '<tr><th>Lienzo final</th><td>' . (int) $s['canvas'] . ' × ' . (int) $s['canvas'] . ' px (fijo)</td></tr>';
+		echo '<tr><th>Margen interior mínimo</th><td><input type="number" name="margin" min="0" max="300" value="' . (int) $s['margin'] . '"> px <p class="description">Área útil para el objeto: ' . (int) ( $s['canvas'] - 2 * $s['margin'] ) . ' × ' . (int) ( $s['canvas'] - 2 * $s['margin'] ) . ' px. Súbelo (p. ej. 60–90) si los productos quedan demasiado grandes en el listado.</p></td></tr>';
+		echo '<tr><th>Ocupación mínima</th><td><input type="number" name="min_fill" min="30" max="100" value="' . (int) $s['min_fill'] . '"> % <p class="description">Por debajo, una imagen 1080×1080 se marca como «objeto pequeño / exceso de blanco». Se mide sobre el lado mayor, así un objeto estrecho no se penaliza.</p></td></tr>';
+		echo '<tr><th>Tolerancia de blanco</th><td><input type="number" name="white_tol" min="200" max="254" value="' . (int) $s['white_tol'] . '"> <p class="description">Un píxel con R, G y B ≥ este valor se considera fondo. Bájalo (235) si hay ruido gris; súbelo (248) para productos muy claros.</p></td></tr>';
+		echo '<tr><th>Ampliación máxima</th><td><input type="text" name="max_upscale" size="4" value="' . esc_attr( $s['max_upscale'] ) . '"> × <p class="description">Si para encajar el objeto habría que ampliarlo más, pasa a «Revisión manual» por baja resolución.</p></td></tr>';
+		echo '<tr><th>Formato de salida</th><td><select name="format">';
+		foreach ( array( 'avif' => 'AVIF (recomendado)', 'webp' => 'WebP', 'jpeg' => 'JPEG' ) as $k => $l ) { echo '<option value="' . esc_attr( $k ) . '"' . selected( $s['format'], $k, false ) . '>' . esc_html( $l ) . '</option>'; }
+		echo '</select> calidad <input type="number" name="quality" min="40" max="95" value="' . (int) $s['quality'] . '"> · si AVIF falla: <select name="fallback">';
+		foreach ( array( 'none' => 'mostrar error (no cambiar)', 'webp' => 'usar WebP', 'jpeg' => 'usar JPEG' ) as $k => $l ) { echo '<option value="' . esc_attr( $k ) . '"' . selected( $s['fallback'], $k, false ) . '>' . esc_html( $l ) . '</option>'; }
+		echo '</select> <button type="button" class="button" id="pr-avif-test">Probar codificación en este servidor</button><p class="description" id="pr-avif-out"></p></td></tr>';
+		echo '<tr><th>Productos por lote (análisis)</th><td><input type="number" name="scan_batch" min="1" max="40" value="' . (int) $s['scan_batch'] . '"> <p class="description">Bájalo si el servidor da errores de tiempo o memoria.</p></td></tr>';
+		echo '<tr><th>Protección frente a importadores</th><td><label><input type="checkbox" name="protect" value="1"' . checked( $s['protect'], 1, false ) . '> Impedir que procesos automáticos (cron, «Reparar» o «Convertir a AVIF» de Makito, otros importadores) sustituyan una imagen corregida</label><p class="description">Los cambios que hagas tú a mano en la ficha del producto siempre se permiten.</p></td></tr>';
+		echo '</table><p><button class="button button-primary">Guardar ajustes</button></p></form></details>';
+
+		// Registro
+		$log = array_reverse( (array) get_option( self::OPT_LOG, array() ) );
+		echo '<details class="pr-box"><summary><strong>Registro</strong> (' . count( $log ) . ')</summary>';
+		if ( $log ) {
+			echo '<table class="widefat striped"><thead><tr><th>Fecha</th><th>Producto</th><th>Acción</th><th>Resultado</th></tr></thead><tbody>';
+			foreach ( array_slice( $log, 0, 100 ) as $l ) {
+				echo '<tr><td>' . esc_html( $l['t'] ) . '</td><td>' . ( $l['pid'] ? '<a href="' . esc_url( get_edit_post_link( $l['pid'] ) ) . '">' . esc_html( $l['sku'] ?: '#' . $l['pid'] ) . '</a>' : '—' ) . '</td><td>' . esc_html( $l['a'] ) . '</td><td style="color:' . ( $l['ok'] ? 'inherit' : '#d63638' ) . '">' . esc_html( $l['m'] ) . '</td></tr>';
+			}
+			echo '</tbody></table>';
+		} else { echo '<p>Sin entradas.</p>'; }
+		echo '</details>';
+
+		self::assets( $c, $scan_pending, $job_pending );
+		echo '</div>';
+	}
+
+	private static function assets( $c, $scan_pending, $job_pending ) {
+		$cfg = array( 'ajax' => admin_url( 'admin-ajax.php' ), 'nonce' => wp_create_nonce( self::NONCE ), 'ajuste' => (int) $c['ajuste'] );
+		?>
+<style>
+.pr-imged .pr-intro{max-width:900px;font-size:14px}
+.pr-imged .pr-cards{display:flex;flex-wrap:wrap;gap:10px;margin:14px 0}
+.pr-imged .pr-card{display:flex;flex-direction:column;min-width:120px;padding:12px 14px;background:#fff;border:1px solid #dcdcde;border-top:4px solid;border-radius:6px;text-decoration:none;color:#1d2327}
+.pr-imged .pr-card .n{font-size:24px;font-weight:600;line-height:1.2}.pr-imged .pr-card .l{color:#50575e}
+.pr-imged .pr-box{background:#fff;border:1px solid #dcdcde;border-radius:6px;padding:14px 18px;margin:14px 0;max-width:1400px}
+.pr-imged details.pr-box summary{cursor:pointer}
+.pr-imged .pr-progress .bar{height:12px;background:#f0f0f1;border-radius:6px;overflow:hidden;max-width:600px}
+.pr-imged .pr-progress .bar span{display:block;height:100%;background:#2271b1;transition:width .3s}
+.pr-imged .pr-badge{color:#fff;padding:2px 8px;border-radius:10px;font-size:12px;white-space:nowrap}
+.pr-imged .pr-table td{vertical-align:middle}
+.pr-imged .pr-fix{margin-top:16px;padding-top:12px;border-top:1px solid #dcdcde}
+.pr-imged .pr-results{max-height:220px;overflow:auto;margin:8px 0 0;font-size:12px}
+.pr-imged .pr-results .err{color:#d63638}
+.pr-imged .pr-compare{display:flex;flex-wrap:wrap;gap:18px;margin-top:12px}
+.pr-imged .pr-compare figure{margin:0;text-align:center}
+.pr-imged .pr-compare img{width:300px;height:300px;object-fit:contain;background:repeating-conic-gradient(#f3f3f3 0 25%,#fff 0 50%) 0 0/16px 16px;border:1px solid #c3c4c7}
+.pr-imged .pr-compare .after img{background:#fff;outline:1px dashed #2271b1}
+.pr-imged .pr-test-info{max-width:900px}
+</style>
+<script>
+(function(){
+const C=<?php echo wp_json_encode( $cfg ); ?>;
+const $=s=>document.querySelector(s), $$=s=>Array.from(document.querySelectorAll(s));
+const esc=t=>String(t==null?'':t).replace(/[&<>"']/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+async function call(action,data){
+  const body=new URLSearchParams({action:'pr_imged_'+action,nonce:C.nonce});
+  Object.entries(data||{}).forEach(([k,v])=>{ if(Array.isArray(v)) v.forEach(x=>body.append(k+'[]',x)); else body.append(k,v); });
+  const r=await fetch(C.ajax,{method:'POST',credentials:'same-origin',body});
+  let j; try{ j=await r.json(); }catch(e){ throw new Error('Respuesta no válida del servidor (posible límite de memoria o tiempo).'); }
+  if(!j.success){ const e=new Error((j.data&&j.data.message)||'Error desconocido'); e.busy=!!(j.data&&j.data.busy); e.pending=!!(j.data&&j.data.pending); throw e; }
+  return j.data;
+}
+function setCounts(c){ if(!c) return; Object.entries(c).forEach(([k,v])=>{ const el=document.querySelector('[data-count="'+k+'"]'); if(el) el.textContent=Number(v).toLocaleString('es-ES'); }); }
+function bar(box,pct,txt){ box.hidden=false; box.querySelector('.bar span').style.width=Math.max(0,Math.min(100,pct))+'%'; if(txt!=null) box.querySelector('.txt').textContent=txt; }
+
+/* ---- 1. Detectar ---- */
+let scanStop=false;
+async function scanLoop(){
+  const box=$('#pr-scan-progress'); scanStop=false; $('#pr-scan').disabled=true; $('#pr-scan-resume').hidden=true;
+  while(!scanStop){
+    try{
+      const d=await call('scan_step');
+      setCounts(d.counts);
+      bar(box,100*d.offset/Math.max(1,d.total),'Analizados '+d.offset+' de '+d.total+(d.errors&&d.errors.length?' · Último error: '+d.errors[d.errors.length-1]:''));
+      if(d.done){ box.querySelector('.txt').textContent='Análisis terminado: '+d.offset+' productos. Recargando la tabla…'; setTimeout(()=>location.reload(),900); return; }
+    }catch(e){
+      if(e.busy){ await sleep(2500); continue; }
+      box.querySelector('.txt').textContent='Interrumpido: '+e.message+' Puedes reanudar; lo analizado se conserva.'; $('#pr-scan-resume').hidden=false; break;
+    }
+  }
+  $('#pr-scan').disabled=false;
+}
+$('#pr-scan').addEventListener('click',async()=>{
+  try{ const d=await call('scan_start',{full:$('#pr-scan-full').checked?1:0}); bar($('#pr-scan-progress'),100*d.offset/Math.max(1,d.total),(d.resumed?'Reanudando análisis… ':'Iniciando análisis de ')+d.total+' productos…'); scanLoop(); }
+  catch(e){ alert(e.message); }
+});
+$('#pr-scan-resume').addEventListener('click',scanLoop);
+$('#pr-scan-cancel').addEventListener('click',async()=>{ scanStop=true; try{ const d=await call('scan_cancel'); $('#pr-scan-progress .txt').textContent=d.message; }catch(e){} $('#pr-scan').disabled=false; });
+
+/* ---- Prueba individual ---- */
+async function test(q){
+  const out=$('#pr-test-out'); out.innerHTML='<p>Analizando y generando vista previa…</p>';
+  try{
+    const d=await call('test',{q});
+    if(d.choose){ out.innerHTML='<p>Hay varios productos. Elige uno:</p><ul>'+d.choose.map(p=>'<li><a href="#" class="pr-pick" data-q="'+p.id+'">'+esc(p.name)+' <code>'+esc(p.sku||'#'+p.id)+'</code></a></li>').join('')+'</ul>'; return; }
+    let h='<div class="pr-test-info"><h3><a href="'+esc(d.edit)+'">'+esc(d.name)+'</a> <code>'+esc(d.sku||'#'+d.id)+'</code> · '+esc(d.supplier)+'</h3>';
+    h+='<p><strong>Estado:</strong> '+esc(d.status_label)+' · <strong>Medidas actuales:</strong> '+esc(d.dims)+(d.margin!=null?' · <strong>Margen:</strong> '+d.margin+' px':'')+(d.fill!=null?' · <strong>Ocupación:</strong> '+Math.round(d.fill)+' %':'')+'</p>';
+    if(d.reasons.length) h+='<p><strong>Motivo:</strong> '+d.reasons.map(esc).join('; ')+'</p>';
+    if(d.notes.length) h+='<p class="description">'+d.notes.map(esc).join(' · ')+'</p>';
+    h+='</div><div class="pr-compare">';
+    h+='<figure><img src="'+esc(d.before)+'" alt=""><figcaption>Antes (imagen actual)</figcaption></figure>';
+    if(d.original) h+='<figure><img src="'+esc(d.original)+'" alt=""><figcaption>Original conservado (fuente)</figcaption></figure>';
+    h+= d.after ? '<figure class="after"><img src="'+d.after+'" alt=""><figcaption>Después (1080×1080, vista reducida)</figcaption></figure>' : '<p class="notice notice-error inline" style="padding:8px">No se puede generar: '+esc(d.after_error||'sin imagen')+'</p>';
+    h+='</div><p style="margin-top:12px">';
+    if(d.after) h+='<button type="button" class="button button-primary pr-apply" data-pid="'+d.id+'">Aplicar corrección a este producto</button> ';
+    if(d.has_original) h+='<button type="button" class="button pr-restore" data-pid="'+d.id+'">Restaurar original</button>';
+    h+='</p><p class="pr-apply-msg"></p>';
+    out.innerHTML=h; out.scrollIntoView({behavior:'smooth',block:'start'});
+  }catch(e){ out.innerHTML='<div class="notice notice-error inline"><p>'+esc(e.message)+'</p></div>'; }
+}
+$('#pr-test').addEventListener('click',()=>{ const q=$('#pr-test-q').value.trim(); if(q) test(q); });
+$('#pr-test-q').addEventListener('keydown',e=>{ if(e.key==='Enter'){ e.preventDefault(); $('#pr-test').click(); } });
+document.addEventListener('click',async e=>{
+  const t=e.target;
+  if(t.classList.contains('pr-pick')){ e.preventDefault(); test(t.dataset.q); }
+  if(t.classList.contains('pr-preview')){ $('#pr-test-q').value=t.dataset.q; test(t.dataset.q); }
+  if(t.classList.contains('pr-apply')){
+    t.disabled=true; const msg=t.closest('#pr-test-out').querySelector('.pr-apply-msg'); msg.textContent='Generando y validando la imagen…';
+    try{ const d=await call('fix_one',{pid:t.dataset.pid}); msg.innerHTML='<strong style="color:#008a20">✔ '+esc(d.message)+'</strong> Revisa la ficha en la tienda. «Corregir todas» ya está disponible.'; $('#pr-fix-all').disabled=false; }
+    catch(err){ msg.innerHTML='<strong style="color:#d63638">'+esc(err.message)+'</strong>'; t.disabled=false; }
+  }
+  if(t.classList.contains('pr-restore')){
+    if(!confirm('¿Volver a poner la imagen original en este producto? La versión normalizada se queda en Medios.')) return;
+    t.disabled=true;
+    try{ await call('restore',{pid:t.dataset.pid}); t.textContent='Restaurada'; setTimeout(()=>location.reload(),700); }
+    catch(err){ alert(err.message); t.disabled=false; }
+  }
+});
+
+/* ---- Selección ---- */
+const all=$('#pr-check-all');
+if(all) all.addEventListener('change',()=>{ $$('.pr-row').forEach(cb=>{ if(cb.dataset.status!=='manual') cb.checked=all.checked; }); });
+
+/* ---- 2. Corregir ---- */
+let fixStop=false;
+async function fixLoop(){
+  const box=$('#pr-fix-progress'), list=box.querySelector('.pr-results'); fixStop=false; $('#pr-fix-resume').hidden=true;
+  $('#pr-fix-selected').disabled=true; $('#pr-fix-all').disabled=true;
+  while(!fixStop){
+    try{
+      const d=await call('fix_step');
+      (d.items||[]).forEach(it=>{ const li=document.createElement('li'); li.className=it.ok?'':'err'; li.textContent=(it.ok?'✔ ':'✖ ')+it.label+' — '+it.message; list.prepend(li); });
+      setCounts(d.counts);
+      bar(box,100*d.processed/Math.max(1,d.total),'Procesados '+d.processed+' de '+d.total+(d.ok!=null?' · Corregidos '+d.ok+' · Sin cambios '+d.skip+' · Errores '+d.err:''));
+      if(d.done){ box.querySelector('.txt').textContent+=' — Terminado.'; $('#pr-fix-selected').disabled=false; return; }
+    }catch(e){
+      if(e.busy){ await sleep(2500); continue; }
+      box.querySelector('.txt').textContent='Interrumpido: '+e.message+' Puedes reanudar; lo corregido se conserva.'; $('#pr-fix-resume').hidden=false; break;
+    }
+  }
+  $('#pr-fix-selected').disabled=false;
+}
+async function fixStart(data){
+  try{ const d=await call('fix_start',data); const box=$('#pr-fix-progress'); box.querySelector('.pr-results').innerHTML=''; bar(box,0,'Corrigiendo '+d.total+' productos…'); fixLoop(); }
+  catch(e){ if(e.pending){ $('#pr-fix-progress').hidden=false; $('#pr-fix-resume').hidden=false; } alert(e.message); }
+}
+$('#pr-fix-selected').addEventListener('click',()=>{
+  const ids=$$('.pr-row:checked').map(cb=>cb.value);
+  if(!ids.length){ alert('Marca al menos un producto en la tabla.'); return; }
+  const manual=$$('.pr-row:checked').filter(cb=>cb.dataset.status==='manual').length;
+  if(!confirm('Se crearán '+ids.length+' imágenes nuevas 1080×1080 y se asignarán como principales. Los originales se conservan.'+(manual?'\n\nIncluye '+manual+' de «Revisión manual»: ¿has comprobado su vista previa?':'')+'\n\n¿Continuar?')) return;
+  fixStart({ids});
+});
+$('#pr-fix-all').addEventListener('click',()=>{
+  if(!confirm('Se corregirán TODOS los productos marcados como «Necesita ajuste» ('+C.ajuste+' en el último análisis), en lotes pequeños. «Revisión manual» queda fuera. Los originales se conservan y se pueden restaurar.\n\n¿Continuar?')) return;
+  fixStart({all:1});
+});
+$('#pr-fix-resume').addEventListener('click',fixLoop);
+$('#pr-fix-cancel').addEventListener('click',async()=>{ fixStop=true; try{ const d=await call('fix_cancel'); $('#pr-fix-progress .txt').textContent=d.message; }catch(e){} $('#pr-fix-selected').disabled=false; });
+
+/* ---- Prueba AVIF ---- */
+$('#pr-avif-test').addEventListener('click',async()=>{ const o=$('#pr-avif-out'); o.textContent='Probando…'; try{ const d=await call('avif_test'); o.textContent=d.message; }catch(e){ o.textContent=e.message; } });
+})();
+</script>
+		<?php
+	}
+}
+PR_Editor_Imagenes_Producto::boot();
+}
